@@ -43,7 +43,7 @@ def fake_app(name):
     exe = os.path.join(d, name + ".exe")
     os.replace(os.path.join(d, "python.exe"), exe)
     # via "start" so it is NOT our child (Zone never touches its own children)
-    subprocess.run(["cmd", "/c", "start", "", "/min", exe, "-c", CHILD],
+    subprocess.run(["cmd", "/c", "start", "", "/b", exe, "-c", CHILD],   # /b: no window on the desktop
                    env=dict(os.environ, PYTHONHOME=sys.base_prefix), creationflags=core.NO_WINDOW)
     for _ in range(150):                         # slow CI machines: wait up to 30 s
         mine = [q for q in psutil.process_iter(["exe"]) if q.info["exe"] and q.info["exe"].lower() == exe.lower()]
