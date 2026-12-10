@@ -32,9 +32,11 @@ kill_leftovers()
 
 
 def fake_app(name):
-    """A copy of python.exe named like a torrent client, with one child process."""
-    d = os.path.join(TMP, "apps", name)
-    os.makedirs(d, exist_ok=True)
+    """A copy of python.exe named like a torrent client, with one child process.
+    Each call gets its own folder: a previous copy may still hold its files open for a moment."""
+    os.makedirs(os.path.join(TMP, "apps"), exist_ok=True)
+    d = os.path.join(tempfile.mkdtemp(dir=os.path.join(TMP, "apps")), name)
+    os.makedirs(d)
     for f in os.listdir(sys.base_prefix):
         if f == "python.exe" or (f.endswith(".dll") and f.startswith(("python", "vcruntime"))):
             shutil.copy(os.path.join(sys.base_prefix, f), d)
@@ -43,10 +45,10 @@ def fake_app(name):
     # via "start" so it is NOT our child (Zone never touches its own children)
     subprocess.run(["cmd", "/c", "start", "", "/min", exe, "-c", CHILD],
                    env=dict(os.environ, PYTHONHOME=sys.base_prefix), creationflags=core.NO_WINDOW)
-    for _ in range(50):
+    for _ in range(150):                         # slow CI machines: wait up to 30 s
         mine = [q for q in psutil.process_iter(["exe"]) if q.info["exe"] and q.info["exe"].lower() == exe.lower()]
         top = [q for q in mine if q.ppid() not in {m.pid for m in mine}]
-        if top and top[0].children():
+        if top and len(mine) >= 2:               # the app AND its own child are up (conhost doesn't count)
             return top[0]
         time.sleep(0.2)
     raise RuntimeError("fake app did not start")
