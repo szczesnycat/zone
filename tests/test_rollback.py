@@ -1,0 +1,217 @@
+"""Rollback tests on real processes. Run: python tests/test_rollback.py
+Uses a throwaway %APPDATA%, never pauses your real programs."""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import winreg
+
+TMP = tempfile.mkdtemp(prefix="zone-test-")
+os.environ["APPDATA"] = TMP                       # must happen before importing core
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import psutil  # noqa: E402
+import core    # noqa: E402
+
+CHILD = "import subprocess,sys,time;subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)']);time.sleep(120)"
+
+
+def kill_leftovers():
+    """Fake apps from earlier interrupted runs."""
+    for q in psutil.process_iter(["exe"]):
+        if q.info["exe"] and "zone-test-" in q.info["exe"]:
+            try:
+                q.resume(); q.kill()
+            except psutil.Error:
+                pass
+
+
+kill_leftovers()
+
+
+def fake_app(name):
+    """A copy of python.exe named like a torrent client, with one child process."""
+    d = os.path.join(TMP, "apps", name)
+    os.makedirs(d, exist_ok=True)
+    for f in os.listdir(sys.base_prefix):
+        if f == "python.exe" or (f.endswith(".dll") and f.startswith(("python", "vcruntime"))):
+            shutil.copy(os.path.join(sys.base_prefix, f), d)
+    exe = os.path.join(d, name + ".exe")
+    os.replace(os.path.join(d, "python.exe"), exe)
+    # via "start" so it is NOT our child (Zone never touches its own children)
+    subprocess.run(["cmd", "/c", "start", "", "/min", exe, "-c", CHILD],
+                   env=dict(os.environ, PYTHONHOME=sys.base_prefix), creationflags=core.NO_WINDOW)
+    for _ in range(50):
+        mine = [q for q in psutil.process_iter(["exe"]) if q.info["exe"] and q.info["exe"].lower() == exe.lower()]
+        top = [q for q in mine if q.ppid() not in {m.pid for m in mine}]
+        if top and top[0].children():
+            return top[0]
+        time.sleep(0.2)
+    raise RuntimeError("fake app did not start")
+
+
+def statuses(proc):
+    return {t.status() for t in [proc] + proc.children(recursive=True) if core.base(t.name()) not in core.NEVER}
+
+
+class Rollback(unittest.TestCase):
+    def setUp(self):
+        self.app = fake_app("qbittorrent")
+        self.mode = core.GameMode()
+        real = core.background_apps(set())
+        self.mode.cfg.update(power=False, gamemode=False,
+                             actions={n: "keep" for n in real if n != "qbittorrent"})
+        self.mode.cfg["actions"]["qbittorrent"] = "pause"
+
+    def tearDown(self):
+        for t in [self.app] + self.app.children(recursive=True):
+            try:
+                t.resume(); t.kill()
+            except psutil.Error:
+                pass
+        if os.path.exists(core.STATE):
+            os.remove(core.STATE)
+
+    def test_pause_whole_tree_and_resume(self):
+        self.mode.enable("Test")
+        self.assertEqual(statuses(self.app), {psutil.STATUS_STOPPED})
+        self.assertEqual(len(core.read_json(core.STATE)["paused"]), 2)   # parent + child recorded
+        self.mode.disable()
+        self.assertNotIn(psutil.STATUS_STOPPED, statuses(self.app))
+        self.assertFalse(os.path.exists(core.STATE))
+
+    def test_crash_recovery(self):
+        self.mode.enable("Test")
+        del self.mode                                   # "crash": nobody calls disable()
+        again = core.GameMode()                         # next start
+        self.assertFalse(again.on)
+        self.assertNotIn(psutil.STATUS_STOPPED, statuses(self.app))
+        self.assertFalse(os.path.exists(core.STATE))
+
+    def test_failed_restore_is_kept_and_retried(self):
+        self.mode.enable("Test")
+        self.mode.state["power"] = core.HIGH_PERF                         # pretend the old plan exists...
+        orig = core.set_plan, core.active_plan
+        core.set_plan = lambda g: False                                    # ...but switching back fails
+        core.active_plan = lambda: core.HIGH_PERF                          # same on any machine (CI too)
+        try:
+            self.mode.disable()
+        finally:
+            core.set_plan, core.active_plan = orig
+        self.assertIn("схема питания", self.mode.errors)
+        self.assertNotIn(psutil.STATUS_STOPPED, statuses(self.app))      # apps resumed anyway
+        self.assertTrue(os.path.exists(core.STATE))                      # failure kept on record
+        st = core.read_json(core.STATE); st["power"] = None; core.write_json(core.STATE, st)
+        core.GameMode()                                                  # retry on next start
+        self.assertFalse(os.path.exists(core.STATE))
+
+    def test_reused_pid_not_resumed(self):
+        core.write_json(core.STATE, {"game": None, "power": None, "gamemode": "untouched", "closed": [],
+                                     "paused": [[self.app.pid, "x", self.app.create_time() - 100]]})
+        self.app.suspend()
+        core.GameMode()                                 # must NOT resume a process that isn't ours
+        self.assertEqual(self.app.status(), psutil.STATUS_STOPPED)
+
+
+class Safety(unittest.TestCase):
+    def setUp(self):
+        self.app = fake_app("qbittorrent")
+        self.mode = core.GameMode()
+        real = core.background_apps(set())
+        self.mode.cfg.update(power=False, gamemode=False,
+                             actions={n: "keep" for n in real if n != "qbittorrent"})
+        self.mode.cfg["actions"]["qbittorrent"] = "pause"
+        self.orig = (core.GAMEBAR_KEY, core.foreground_pid, psutil.Process.suspend)
+
+    def tearDown(self):
+        core.GAMEBAR_KEY, core.foreground_pid, psutil.Process.suspend = self.orig
+        Rollback.tearDown(self)
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, r"Software\ZoneTest")
+        except OSError:
+            pass
+
+    def test_registry_restored(self):
+        core.GAMEBAR_KEY = r"Software\ZoneTest"                     # a throwaway key, not the real one
+        core.reg_set(core.GAMEBAR_KEY, "AutoGameModeEnabled", 0)
+        self.mode.cfg["gamemode"] = True
+        self.mode.enable("Test")
+        self.assertEqual(core.reg_get(core.GAMEBAR_KEY, "AutoGameModeEnabled"), 1)
+        self.mode.disable()
+        self.assertEqual(core.reg_get(core.GAMEBAR_KEY, "AutoGameModeEnabled"), 0)
+
+    def test_foreground_app_skipped_whole(self):
+        child = [c for c in self.app.children() if c.name().lower() == "qbittorrent.exe"][0].pid
+        core.foreground_pid = lambda: child                          # user is looking at the child's window
+        self.mode.enable("Test")
+        self.assertNotIn(psutil.STATUS_STOPPED, statuses(self.app))  # neither parent nor child frozen
+        self.mode.disable()
+
+    def test_thaw_when_user_switches_to_it(self):
+        self.mode.enable("Test")
+        self.assertEqual(statuses(self.app), {psutil.STATUS_STOPPED})
+        self.assertEqual(self.mode.thaw(self.app.pid), "qbittorrent")
+        self.assertNotIn(psutil.STATUS_STOPPED, statuses(self.app))      # whole app, child too
+        self.assertEqual(core.read_json(core.STATE)["paused"], [])
+        self.mode.disable()
+
+    def test_power_plan_changed_by_user_is_kept(self):
+        self.mode.enable("Test")
+        self.mode.state["power"] = "11111111-2222-3333-4444-555555555555"   # an old plan that no longer exists
+        self.mode.disable()
+        self.assertNotIn("схема питания", self.mode.errors)                # dropped instead of retrying forever
+        self.assertFalse(os.path.exists(core.STATE))
+
+    def test_crash_in_the_middle_of_enable(self):
+        calls = []
+        real = psutil.Process.suspend
+
+        def flaky(proc):
+            calls.append(proc.pid)
+            if len(calls) == 2:
+                raise KeyboardInterrupt("simulated crash")         # dies after freezing one process
+            real(proc)
+        psutil.Process.suspend = flaky
+        with self.assertRaises(KeyboardInterrupt):
+            self.mode.enable("Test")
+        psutil.Process.suspend = real
+        self.assertIn(psutil.STATUS_STOPPED, statuses(self.app))     # half-frozen app left behind
+        core.GameMode()                                              # next start
+        self.assertNotIn(psutil.STATUS_STOPPED, statuses(self.app))
+        self.assertFalse(os.path.exists(core.STATE))
+
+
+class Detection(unittest.TestCase):
+    def test_game_found_and_tools_ignored(self):
+        game = fake_app("FakeGame")
+        tool = fake_app("wallpaper64")
+        BIG = "b=bytearray(400*2**20);import time;time.sleep(30)"
+        try:
+            folders = {os.path.normcase(os.path.join(TMP, "apps")) + os.sep}
+            self.assertIsNone(core.running_game(folders))               # under 300 MB: not a game
+            wp = subprocess.Popen([tool.exe(), "-c", BIG], env=dict(os.environ, PYTHONHOME=sys.base_prefix),
+                                  creationflags=core.NO_WINDOW)
+            time.sleep(2)
+            self.assertIsNone(core.running_game(folders))               # big, but Wallpaper Engine is not a game
+            big = subprocess.Popen([game.exe(), "-c", BIG],
+                                   env=dict(os.environ, PYTHONHOME=sys.base_prefix), creationflags=core.NO_WINDOW)
+            time.sleep(2)
+            self.assertEqual(core.running_game(folders), ("FakeGame", big.pid))
+            big.kill(); wp.kill()
+        finally:
+            for p in (game, tool):
+                for t in [p] + p.children(recursive=True):
+                    try:
+                        t.kill()
+                    except psutil.Error:
+                        pass
+
+
+if __name__ == "__main__":
+    try:
+        unittest.main(verbosity=2)
+    finally:
+        kill_leftovers(); time.sleep(0.5)
+        shutil.rmtree(TMP, ignore_errors=True)
