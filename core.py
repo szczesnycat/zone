@@ -1,11 +1,15 @@
-"""Zone — honest game mode. Everything it changes it puts back.
+"""Zone — honest game mode. Everything it changes it writes down first, so it can put it back.
 Made by The_Histi"""
+import ctypes
 import glob
 import json
+import logging
 import os
 import re
 import subprocess
+import sys
 import winreg
+from logging.handlers import RotatingFileHandler
 
 import psutil
 
@@ -14,10 +18,20 @@ CFG = os.path.join(DATA, "config.json")
 STATE = os.path.join(DATA, "active.json")   # what we changed; survives a crash so we can undo it
 NO_WINDOW = 0x08000000
 
+log = logging.getLogger("zone")
+if not log.handlers:
+    try:
+        os.makedirs(DATA, exist_ok=True)
+        _h = RotatingFileHandler(os.path.join(DATA, "zone.log"), maxBytes=512 * 1024, backupCount=1,
+                                 encoding="utf-8")
+        _h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    except OSError:                                       # no writable APPDATA: run without a log
+        _h = logging.NullHandler()
+    log.addHandler(_h); log.setLevel(logging.INFO)
+
 HIGH_PERF = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
-TOASTS_KEY = r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings"
-TOASTS_VAL = "NOC_GLOBAL_SETTING_TOASTS_ENABLED"
 GAMEBAR_KEY = r"Software\Microsoft\GameBar"
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 # exe name (lowercase, no .exe) -> (group, default action)
 KNOWN = {
@@ -25,10 +39,9 @@ KNOWN = {
     "opera": ("Браузеры", "keep"), "browser": ("Браузеры", "keep"), "brave": ("Браузеры", "keep"),
     "vivaldi": ("Браузеры", "keep"),
     "tide": ("Загрузки", "pause"), "qbittorrent": ("Загрузки", "pause"), "utorrent": ("Загрузки", "pause"),
-    "bittorrent": ("Загрузки", "pause"), "transmission-qt": ("Загрузки", "pause"),
+    "bittorrent": ("Загрузки", "pause"), "transmission-qt": ("Загрузки", "pause"), "biglybt": ("Загрузки", "pause"),
     "onedrive": ("Синхронизация", "pause"), "dropbox": ("Синхронизация", "pause"),
     "googledrivefs": ("Синхронизация", "pause"), "yandexdisk2": ("Синхронизация", "pause"),
-    "ccxprocess": ("Синхронизация", "pause"), "creative cloud": ("Синхронизация", "pause"),
     "telegram": ("Мессенджеры", "keep"), "discord": ("Мессенджеры", "keep"), "whatsapp": ("Мессенджеры", "keep"),
     "ms-teams": ("Мессенджеры", "keep"), "slack": ("Мессенджеры", "keep"),
     "spotify": ("Музыка", "keep"), "yandexmusic": ("Музыка", "keep"),
@@ -36,35 +49,64 @@ KNOWN = {
     "ubisoftconnect": ("Лаунчеры", "keep"),
 }
 
-# never touched: Windows, drivers, anti-cheats, launchers the game needs, overlays, and ourselves
+# never touched: Windows, drivers, anti-cheats, launchers/overlays the game needs, recorders
 NEVER = {
     "system", "registry", "smss", "csrss", "wininit", "winlogon", "services", "lsass", "svchost", "dwm",
     "explorer", "sihost", "fontdrvhost", "ctfmon", "taskhostw", "runtimebroker", "searchhost", "startmenuexperiencehost",
     "shellexperiencehost", "textinputhost", "applicationframehost", "systemsettings", "securityhealthsystray",
     "msmpeng", "nissrv", "audiodg", "conhost", "dllhost", "wudfhost", "spoolsv", "lsaiso", "memory compression",
+    "taskmgr", "msedgewebview2", "widgets", "phoneexperiencehost", "lockapp", "useroobebroker",
+    # launchers and overlays
     "steam", "steamwebhelper", "steamservice", "gameoverlayui", "gameoverlayui64",
-    "rockstarservice", "launcher", "socialclubhelper", "playrdr2",
-    "easyanticheat", "easyanticheat_eos", "beservice", "vgc", "vgtray", "faceitclient", "faceit", "eaanticheat.gameservice",
-    "nvcontainer", "nvdisplay.container", "nvidia overlay", "nvidia share", "nvsphelper64", "amdrsserv", "radeonsoftware",
-    "pulse", "zone", "python", "pythonw", "claude", "code", "powershell", "pwsh", "cmd", "windowsterminal", "openconsole",
-    "obs64", "obs32", "presentmon-2.6.1-x64", "msedgewebview2", "widgets", "phoneexperiencehost",
+    "rockstarservice", "launcher", "socialclubhelper", "playrdr2", "playgtav",
+    "nvcontainer", "nvdisplay.container", "nvidia overlay", "nvidia share", "nvsphelper64", "amdrsserv",
+    "radeonsoftware", "gamebar", "gamebarftserver", "xboxgamebarwidgets",
+    "rtss", "rtsshooksloader64", "msiafterburner", "icue", "lghub", "lghub_agent", "lghub_system_tray",
+    "lghub_updater", "razer synapse 3", "razercentralservice", "rzsynapse", "armourycrate.usersessionhelper",
+    "steelseriesgg", "steelseriesengine", "wooting", "nzxt cam",
+    # anti-cheats
+    "easyanticheat", "easyanticheat_eos", "easyanticheat_eos_setup", "beservice", "beclient", "battleye",
+    "vgc", "vgtray", "faceitclient", "faceit", "faceitservice", "eaanticheat.gameservice", "eaanticheat.installer",
+    "xigncode", "xcoronahost", "gameguard", "gamemon", "gamemon64", "npggnt", "nprotect", "ricochet",
+    "mhyprot", "acesvc", "tencentace",
+    # recorders, terminals, our own helpers
+    "obs64", "obs32", "presentmon-2.6.1-x64", "pulse", "zone",
+    "powershell", "pwsh", "cmd", "windowsterminal", "openconsole",
 }
 
-DEFAULTS = {"actions": {}, "power": True, "toasts": True, "gamemode": True, "auto": True}
+# heavy non-game things that live in game folders (Steam tools etc.)
+NOT_GAMES = re.compile(r"^(unins|setup|crash|redist|vc_redist|dxsetup|ue4prereq|launcher$|play(rdr2|gtav)$|"
+                       r"wallpaper(32|64|engine)|ui32|blender|steamvr|vrserver|vrmonitor|vrcompositor)", re.I)
+
+DEFAULTS = {"actions": {}, "power": True, "gamemode": True, "auto": True}
+
+
+# --------------------------------------------------------------------------- files
+def write_json(path, data):
+    """Atomic: a crash mid-write never leaves a broken file behind."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+        f.flush(); os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
 
 
 def load_cfg():
     cfg = json.loads(json.dumps(DEFAULTS))
-    try:
-        cfg.update(json.load(open(CFG, encoding="utf-8")))
-    except (OSError, ValueError):
-        pass
+    cfg.update(read_json(CFG) or {})
     return cfg
 
 
 def save_cfg(cfg):
-    os.makedirs(DATA, exist_ok=True)
-    json.dump(cfg, open(CFG, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    write_json(CFG, cfg)
 
 
 def base(name):
@@ -74,18 +116,33 @@ def base(name):
 
 # --------------------------------------------------------------------------- power plan
 def active_plan():
-    out = subprocess.run(["powercfg", "/getactivescheme"], capture_output=True, text=True,
-                         creationflags=NO_WINDOW, encoding="cp866", errors="ignore").stdout
+    try:
+        out = subprocess.run(["powercfg", "/getactivescheme"], capture_output=True, creationflags=NO_WINDOW,
+                             timeout=10).stdout.decode("cp866", "ignore")
+    except (OSError, subprocess.SubprocessError):
+        return None
     m = re.search(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", out, re.I)
     return m.group(1).lower() if m else None
 
 
+def plan_exists(guid):
+    try:
+        out = subprocess.run(["powercfg", "/list"], capture_output=True, creationflags=NO_WINDOW,
+                             timeout=10).stdout.decode("cp866", "ignore").lower()
+    except (OSError, subprocess.SubprocessError):
+        return True                                       # can't tell: keep trying rather than give up
+    return guid.lower() in out
+
+
 def set_plan(guid):
-    return subprocess.run(["powercfg", "/setactive", guid], capture_output=True,
-                          creationflags=NO_WINDOW).returncode == 0
+    try:
+        return subprocess.run(["powercfg", "/setactive", guid], capture_output=True,
+                              creationflags=NO_WINDOW, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
-# --------------------------------------------------------------------------- registry helpers (HKCU only)
+# --------------------------------------------------------------------------- registry (HKCU only)
 def reg_get(key, name):
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
@@ -99,47 +156,91 @@ def reg_set(key, name, value):
         if value is None:
             try:
                 winreg.DeleteValue(k, name)
-            except OSError:
+            except FileNotFoundError:
                 pass
         else:
             winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, int(value))
 
 
+def _exe_cmd():
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" --tray'
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    main = os.path.abspath(sys.modules["__main__"].__file__)
+    return f'"{pyw}" "{main}" --tray'
+
+
+def autostart_enabled():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            return bool(winreg.QueryValueEx(k, "Zone")[0])
+    except OSError:
+        return False
+
+
+def set_autostart(on):
+    try:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            if on:
+                winreg.SetValueEx(k, "Zone", 0, winreg.REG_SZ, _exe_cmd())
+            else:
+                try:
+                    winreg.DeleteValue(k, "Zone")
+                except FileNotFoundError:
+                    pass
+        return True
+    except OSError as e:
+        log.warning("autostart: %s", e)
+        return False
+
+
 # --------------------------------------------------------------------------- games
 def game_folders():
-    """Install folders of Steam / Epic / Rockstar games, so we never pause the game itself."""
+    """Install folders of Steam / Epic / Rockstar games. Any failure just means fewer folders."""
     folders = set()
     try:
-        k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam")
-        root = winreg.QueryValueEx(k, "SteamPath")[0]
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as k:
+            root = winreg.QueryValueEx(k, "SteamPath")[0]
         libs = {os.path.normpath(root)}
-        txt = open(os.path.join(root, "steamapps", "libraryfolders.vdf"), encoding="utf-8").read()
+        with open(os.path.join(root, "steamapps", "libraryfolders.vdf"), encoding="utf-8", errors="ignore") as f:
+            txt = f.read()
         libs |= {os.path.normpath(p.replace("\\\\", "\\")) for p in re.findall(r'"path"\s+"([^"]+)"', txt)}
         for lib in libs:
             common = os.path.join(lib, "steamapps", "common")
             if os.path.isdir(common):
                 folders |= {os.path.join(common, d) for d in os.listdir(common)}
-    except OSError:
-        pass
+    except Exception as e:  # noqa: BLE001 - no Steam is fine
+        if not getattr(game_folders, "steam_logged", False):   # once, not every 5 minutes
+            log.info("steam: %s", e); game_folders.steam_logged = True
     for m in glob.glob(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests\*.item"):
+        loc = (read_json(m) or {}).get("InstallLocation")
+        if loc:
+            folders.add(loc)
+    # GOG Galaxy and Ubisoft Connect keep install folders in HKLM, one subkey per game
+    for hive, value in ((r"SOFTWARE\WOW6432Node\GOG.com\Games", "path"),
+                        (r"SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs", "InstallDir")):
         try:
-            loc = json.load(open(m, encoding="utf-8")).get("InstallLocation")
-            if loc:
-                folders.add(loc)
-        except (OSError, ValueError):
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, hive) as k:
+                for i in range(winreg.QueryInfoKey(k)[0]):
+                    try:
+                        with winreg.OpenKey(k, winreg.EnumKey(k, i)) as s:
+                            folders.add(winreg.QueryValueEx(s, value)[0])
+                    except OSError:
+                        pass
+        except OSError:
             pass
     for hive in (r"SOFTWARE\WOW6432Node\Rockstar Games", r"SOFTWARE\Rockstar Games"):
         try:
-            k = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, hive)
-            i = 0
-            while True:
-                sub = winreg.EnumKey(k, i); i += 1
-                if sub in ("Launcher", "Rockstar Games Social Club", "Social Club"):
-                    continue
-                try:
-                    folders.add(winreg.QueryValueEx(winreg.OpenKey(k, sub), "InstallFolder")[0])
-                except OSError:
-                    pass
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, hive) as k:
+                for i in range(winreg.QueryInfoKey(k)[0]):
+                    sub = winreg.EnumKey(k, i)
+                    if sub in ("Launcher", "Rockstar Games Social Club", "Social Club"):
+                        continue
+                    try:
+                        with winreg.OpenKey(k, sub) as s:
+                            folders.add(winreg.QueryValueEx(s, "InstallFolder")[0])
+                    except OSError:
+                        pass
         except OSError:
             pass
     return {os.path.normcase(os.path.abspath(f)) + os.sep for f in folders if f and os.path.isdir(f)}
@@ -149,27 +250,49 @@ def running_game(folders):
     """(name, pid) of the heaviest running process from a game folder, or None."""
     best = None
     for p in psutil.process_iter(["exe", "name", "memory_info"]):
-        exe = p.info.get("exe")
-        if not exe:
+        try:
+            exe = p.info.get("exe")
+            if not exe:
+                continue
+            e = os.path.normcase(exe)
+            if not any(e.startswith(f) for f in folders):
+                continue
+            n = base(p.info["name"])
+            if n in NEVER or NOT_GAMES.match(n):
+                continue
+            mem = p.info["memory_info"].rss if p.info.get("memory_info") else 0
+            if mem > 300 * 2**20 and (best is None or mem > best[2]):
+                best = (os.path.splitext(os.path.basename(exe))[0], p.pid, mem)
+        except psutil.Error:
             continue
-        e = os.path.normcase(exe)
-        if not any(e.startswith(f) for f in folders):
-            continue
-        n = base(p.info["name"])
-        if n.startswith(("unins", "crash", "setup", "launcher", "play")) or n in NEVER:
-            continue
-        mem = p.info["memory_info"].rss if p.info.get("memory_info") else 0
-        if mem > 300 * 2**20 and (best is None or mem > best[2]):
-            best = (os.path.splitext(os.path.basename(exe))[0], p.pid, mem)
     return (best[0], best[1]) if best else None
 
 
 # --------------------------------------------------------------------------- background apps
+def foreground_pid():
+    u = ctypes.windll.user32
+    u.GetForegroundWindow.restype = ctypes.c_void_p
+    hwnd = u.GetForegroundWindow()
+    # a frozen app's window gets replaced by a Windows "ghost" window ("Not responding");
+    # map it back to the real (hung) window, so we know which app the user switched to
+    try:
+        u.HungWindowFromGhostWindow.restype = ctypes.c_void_p
+        u.HungWindowFromGhostWindow.argtypes = [ctypes.c_void_p]
+        hwnd = u.HungWindowFromGhostWindow(hwnd) or hwnd
+    except AttributeError:
+        pass
+    pid = ctypes.c_ulong()
+    u.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(pid))
+    return pid.value
+
+
 def protected_pids():
-    """Us and everything above us (the terminal / app that started Zone)."""
+    """Zone itself, its parents (the app that started it) and its children."""
     pids = set()
     try:
-        p = psutil.Process()
+        me = psutil.Process()
+        pids |= {c.pid for c in me.children(recursive=True)}
+        p = me
         while p:
             pids.add(p.pid)
             p = p.parent()
@@ -181,7 +304,11 @@ def protected_pids():
 def background_apps(game_dirs):
     """Group running user apps by exe: {name: {"pids": [...], "ram": bytes, "group": str, "default": str}}"""
     me = protected_pids()
-    user = psutil.Process().username()
+    try:
+        user = psutil.Process().username()
+    except psutil.Error:
+        user = None
+    windir = os.path.normcase(os.environ.get("SystemRoot", r"C:\Windows"))
     apps = {}
     for p in psutil.process_iter(["name", "exe", "username", "memory_info"]):
         try:
@@ -191,101 +318,197 @@ def background_apps(game_dirs):
             if not n or n in NEVER:
                 continue
             exe = os.path.normcase(p.info.get("exe") or "")
-            if not exe or exe.startswith(os.path.normcase(os.environ.get("SystemRoot", r"C:\Windows"))):
+            if not exe or exe.startswith(windir) or any(exe.startswith(f) for f in game_dirs):
                 continue
-            if any(exe.startswith(f) for f in game_dirs):
-                continue
-            a = apps.setdefault(n, {"pids": [], "ram": 0, "group": KNOWN.get(n, ("Другое", "keep"))[0],
-                                    "default": KNOWN.get(n, ("Другое", "keep"))[1], "exe": p.info["exe"]})
+            group, default = KNOWN.get(n, ("Другое", "keep"))
+            a = apps.setdefault(n, {"pids": [], "ram": 0, "group": group, "default": default})
             a["pids"].append(p.pid)
             a["ram"] += p.info["memory_info"].rss if p.info.get("memory_info") else 0
         except psutil.Error:
             continue
-    # hide small unknown helpers, keep everything we know about
     return {n: a for n, a in apps.items() if n in KNOWN or a["ram"] > 120 * 2**20}
 
 
 # --------------------------------------------------------------------------- the switch
 class GameMode:
+    """The state file is written BEFORE every change, so a crash at any moment can be undone."""
+
     def __init__(self):
         self.cfg = load_cfg()
         self.state = None
-        self.recover()
+        self.errors = []
+        self.notes = []
+        self.after_notes = []
+        self.recovered = self.recover()
 
     @property
     def on(self):
         return self.state is not None
 
-    def _save_state(self):
-        os.makedirs(DATA, exist_ok=True)
-        json.dump(self.state, open(STATE, "w", encoding="utf-8"))
+    def _save(self):
+        write_json(STATE, self.state)
 
     def enable(self, game=None):
         if self.on:
             return self.state
+        self.notes = []
+        self.recover()                                    # retry anything a previous run could not undo
+        prev = read_json(STATE) or {}                     # still-unrestored leftovers: keep them on record
         game_dirs = game_folders()
-        st = {"game": game, "power": None, "toasts": "untouched", "gamemode": "untouched",
-              "paused": [], "closed": []}
-        self.state = st
-        self._save_state()                      # save early: if we crash midway we can still undo
-        if self.cfg["power"]:
+        st = self.state = {"game": game, "power": prev.get("power"), "gamemode": prev.get("gamemode", "untouched"),
+                           "paused": prev.get("paused", []), "closed": []}
+        self._save()
+        log.info("enable: game=%s", game)
+        if self.cfg["power"] and not st["power"]:
             cur = active_plan()
-            if cur and cur != HIGH_PERF and set_plan(HIGH_PERF):
-                st["power"] = cur
-        if self.cfg["toasts"]:
-            st["toasts"] = reg_get(TOASTS_KEY, TOASTS_VAL)
-            reg_set(TOASTS_KEY, TOASTS_VAL, 0)
-        if self.cfg["gamemode"]:
-            st["gamemode"] = reg_get(GAMEBAR_KEY, "AutoGameModeEnabled")
-            reg_set(GAMEBAR_KEY, "AutoGameModeEnabled", 1)
-        apps = background_apps(game_dirs)
-        for name, a in apps.items():
+            if cur and cur != HIGH_PERF:
+                st["power"] = cur; self._save()           # write down first, then change
+                if not set_plan(HIGH_PERF):
+                    st["power"] = None; self._save()
+                    self.notes.append("схема «Высокая производительность» на этом ПК недоступна")
+            elif not cur:
+                self.notes.append("не смог узнать схему питания, не трогаю её")
+        if self.cfg["gamemode"] and st["gamemode"] == "untouched":
+            st["gamemode"] = reg_get(GAMEBAR_KEY, "AutoGameModeEnabled"); self._save()
+            try:
+                reg_set(GAMEBAR_KEY, "AutoGameModeEnabled", 1)
+            except OSError as e:
+                st["gamemode"] = "untouched"; self._save(); log.warning("gamemode: %s", e)
+        fg = foreground_pid()
+        safe = protected_pids()
+        for name, a in background_apps(game_dirs).items():
             action = self.cfg["actions"].get(name, a["default"])
-            for pid in a["pids"]:
-                try:
-                    p = psutil.Process(pid)
-                    if action == "pause":
-                        p.suspend()
-                        st["paused"].append([pid, name, p.create_time()])
-                    elif action == "close":
-                        p.terminate()
-                        if name not in st["closed"]:
-                            st["closed"].append(name)
-                except psutil.Error:
-                    pass
-        self._save_state()
+            if action == "keep":
+                continue
+            procs = self._app_tree(a["pids"], game_dirs, safe)
+            if fg in {p.pid for p in procs}:
+                self.notes.append(f"{name}: окно открыто, не трогаю")
+                continue                                  # the user is looking at it: skip the WHOLE app
+            if action == "pause":
+                todo = []
+                for t in procs:
+                    try:
+                        entry = [t.pid, name, t.create_time()]
+                    except psutil.Error:
+                        continue
+                    if entry not in st["paused"]:
+                        st["paused"].append(entry); todo.append(t)
+                self._save()                              # record the whole app once, then freeze it
+                for t in todo:
+                    try:
+                        t.suspend()
+                    except psutil.Error as e:
+                        log.info("skip %s %s: %s", name, t.pid, e)
+            elif action == "close":
+                for pid in a["pids"]:
+                    try:
+                        psutil.Process(pid).terminate()
+                    except psutil.Error:
+                        pass
+                st["closed"].append(name); self._save()
+        log.info("enabled: paused=%d closed=%s", len(st["paused"]), st["closed"])
         return st
 
+    @staticmethod
+    def _app_tree(pids, game_dirs, safe):
+        """All processes of one app plus their children — minus system helpers, games and Zone itself."""
+        seen = {}
+        for pid in pids:
+            try:
+                proc = psutil.Process(pid)
+                for t in [proc] + proc.children(recursive=True):
+                    if t.pid in seen or t.pid in safe or base(t.name()) in NEVER:
+                        continue
+                    exe = os.path.normcase(t.exe() or "")
+                    if any(exe.startswith(f) for f in game_dirs):
+                        continue                          # a launcher's child may be the game itself
+                    seen[t.pid] = t
+            except psutil.Error:
+                continue
+        return list(seen.values())
+
     def disable(self):
+        """Undo everything. Whatever fails stays in the state file and is retried next time."""
         st = self.state
         if not st:
             return None
+        left = []
         for pid, name, ctime in st["paused"]:
             try:
                 p = psutil.Process(pid)
-                if abs(p.create_time() - ctime) < 1:     # same process, not a reused pid
+                if abs(p.create_time() - ctime) < 1:      # same process, not a reused pid
                     p.resume()
-            except psutil.Error:
-                pass
+            except psutil.NoSuchProcess:
+                pass                                      # gone: nothing to resume
+            except psutil.Error as e:
+                left.append([pid, name, ctime]); log.warning("resume %s %s: %s", name, pid, e)
+        st["paused"] = left
         if st.get("power"):
-            set_plan(st["power"])
-        if st.get("toasts") != "untouched":
-            reg_set(TOASTS_KEY, TOASTS_VAL, st["toasts"])
-        if st.get("gamemode") != "untouched":
-            reg_set(GAMEBAR_KEY, "AutoGameModeEnabled", st["gamemode"])
+            cur = active_plan()
+            if cur and cur != HIGH_PERF:
+                log.info("power plan changed by the user during the game (%s), keeping it", cur)
+                st["power"] = None                        # the user's own choice wins
+            elif not plan_exists(st["power"]):
+                log.warning("old power plan %s no longer exists, giving up on it", st["power"])
+                self.notes.append("прежней схемы питания больше нет — оставил «Высокую производительность»")
+                st["power"] = None
+            elif set_plan(st["power"]):
+                st["power"] = None
+            else:
+                log.warning("power plan restore failed")
+        if st.get("gamemode", "untouched") != "untouched":
+            try:
+                reg_set(GAMEBAR_KEY, "AutoGameModeEnabled", st["gamemode"]); st["gamemode"] = "untouched"
+            except OSError as e:
+                log.warning("gamemode restore: %s", e)
+        self.after_notes, self.notes = self.notes, []
+        self.errors = sorted({n for _, n, _ in left}) + (["схема питания"] if st.get("power") else []) + \
+            (["игровой режим Windows"] if st.get("gamemode", "untouched") != "untouched" else [])
         self.state = None
-        try:
-            os.remove(STATE)
-        except OSError:
-            pass
+        if self.errors:
+            st["closed"] = []
+            write_json(STATE, st)                         # keep the record, retry on next start / next game
+            log.warning("disable incomplete: %s", self.errors)
+        else:
+            try:
+                os.remove(STATE)
+            except OSError:
+                pass
+            log.info("disabled, all restored")
         return st
 
+    def thaw(self, pid):
+        """The user switched to a paused app: resume that whole app for the rest of the game."""
+        st = self.state
+        if not st:
+            return None
+        name = next((n for p, n, _ in st["paused"] if p == pid), None)
+        if not name:
+            return None
+        keep = []
+        for p, n, ctime in st["paused"]:
+            if n != name:
+                keep.append([p, n, ctime]); continue
+            try:
+                proc = psutil.Process(p)
+                if abs(proc.create_time() - ctime) < 1:
+                    proc.resume()
+            except psutil.NoSuchProcess:
+                pass
+            except psutil.Error as e:
+                keep.append([p, n, ctime]); log.warning("thaw %s %s: %s", n, p, e)
+        st["paused"] = keep
+        st.setdefault("thawed", []).append(name)
+        self._save()
+        log.info("thawed %s: user switched to it", name)
+        return name
+
     def recover(self):
-        """If Zone was killed while game mode was on, undo everything now."""
-        try:
-            self.state = json.load(open(STATE, encoding="utf-8"))
-        except (OSError, ValueError):
-            self.state = None
+        """If Zone was killed while game mode was on (or a restore failed), undo it now."""
+        st = read_json(STATE)
+        if not st:
             return False
+        log.info("recovering: %s", st)
+        self.state = st
         self.disable()
         return True
