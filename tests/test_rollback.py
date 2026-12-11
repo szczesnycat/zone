@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import ctypes
 import unittest
 import winreg
 
@@ -52,6 +53,12 @@ def fake_app(name):
             return top[0]
         time.sleep(0.2)
     raise RuntimeError("fake app did not start")
+
+
+FAKES = {"qbittorrent", "chrome", "fakegame", "wallpaper64"}
+_real_background_apps = core.background_apps
+core.background_apps = lambda dirs: {n: a for n, a in _real_background_apps(dirs).items() if n in FAKES}
+# ^ tests only ever see their own fake programs: never touch the real Chrome, Discord etc. of whoever runs them
 
 
 def statuses(proc):
@@ -183,6 +190,128 @@ class Safety(unittest.TestCase):
         core.GameMode()                                              # next start
         self.assertNotIn(psutil.STATUS_STOPPED, statuses(self.app))
         self.assertFalse(os.path.exists(core.STATE))
+
+
+class Boost(unittest.TestCase):
+    def setUp(self):
+        self.game = fake_app("fakegame")
+        self.bg = fake_app("chrome")                                    # a "kept" app: lowered, not paused
+        self.mode = core.GameMode()
+        self.mode.cfg.update(power=False, gamemode=False, actions={"chrome": "keep"},
+                             boost=["game_priority", "bg_priority", "trim_ram"])
+
+    def tearDown(self):
+        for app in (self.game, self.bg):
+            for t in [app] + app.children(recursive=True):
+                try:
+                    t.kill()
+                except psutil.Error:
+                    pass
+        if os.path.exists(core.STATE):
+            os.remove(core.STATE)
+
+    def test_priorities_set_and_restored(self):
+        self.mode.enable("FakeGame", self.game.pid)
+        self.assertEqual(self.game.nice(), psutil.HIGH_PRIORITY_CLASS)
+        self.assertEqual(self.bg.nice(), psutil.BELOW_NORMAL_PRIORITY_CLASS)
+        self.mode.disable()
+        self.assertEqual(self.game.nice(), psutil.NORMAL_PRIORITY_CLASS)
+        self.assertEqual(self.bg.nice(), psutil.NORMAL_PRIORITY_CLASS)
+        self.assertFalse(os.path.exists(core.STATE))
+
+    def test_priorities_restored_after_crash(self):
+        self.mode.enable("FakeGame", self.game.pid)
+        del self.mode
+        core.GameMode()
+        self.assertEqual(self.game.nice(), psutil.NORMAL_PRIORITY_CLASS)
+        self.assertEqual(self.bg.nice(), psutil.NORMAL_PRIORITY_CLASS)
+
+    def test_trim_frees_memory(self):
+        import boost
+        big = subprocess.Popen([self.bg.exe(), "-c", "b=bytearray(300*2**20);import time;time.sleep(30)"],
+                               env=dict(os.environ, PYTHONHOME=sys.base_prefix), creationflags=core.NO_WINDOW)
+        time.sleep(2)
+        try:
+            self.assertGreater(boost.trim_working_set(big.pid), 100 * 2**20)   # idle pages go out of RAM
+            self.assertEqual(big.poll(), None)                                   # and the program keeps running
+        finally:
+            big.kill()
+
+    def test_xbox_recording_switch_restores_original(self):
+        import boost
+        orig = boost.DVR
+        boost.DVR = [(r"Software\ZoneTest\A", "GameDVR_Enabled"), (r"Software\ZoneTest\B", "AppCaptureEnabled")]
+        try:
+            core.reg_set(boost.DVR[0][0], boost.DVR[0][1], 1)                  # was on; second value never existed
+            cfg = core.load_cfg()
+            boost.set_dvr(True, cfg)
+            self.assertTrue(boost.dvr_off())
+            boost.set_dvr(False, cfg)
+            self.assertEqual(core.reg_get(*boost.DVR[0]), 1)
+            self.assertIsNone(core.reg_get(*boost.DVR[1]))                      # deleted again, not left as 0
+        finally:
+            boost.DVR = orig
+            for k in ("A", "B", ""):
+                try:
+                    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, rf"Software\ZoneTest\{k}".rstrip("\\"))
+                except OSError:
+                    pass
+
+
+class Denied(unittest.TestCase):
+    """Anti-cheats and admin processes refuse access: Zone must not leave records it can never undo."""
+    def setUp(self):
+        self.app = fake_app("qbittorrent")
+        self.game = fake_app("fakegame")
+        self.mode = core.GameMode()
+        self.mode.cfg.update(power=False, gamemode=False, actions={"qbittorrent": "pause"},
+                             boost=["game_priority"])
+        self.orig = (psutil.Process.suspend, psutil.Process.nice)
+
+    def tearDown(self):
+        psutil.Process.suspend, psutil.Process.nice = self.orig
+        Rollback.tearDown(self)
+        for t in [self.game] + self.game.children(recursive=True):
+            try:
+                t.kill()
+            except psutil.Error:
+                pass
+
+    def test_denied_suspend_leaves_no_record(self):
+        def deny(proc):
+            raise psutil.AccessDenied(proc.pid)
+        psutil.Process.suspend = deny
+        self.mode.enable("Test")
+        self.assertEqual(core.read_json(core.STATE)["paused"], [])
+        self.mode.disable()
+        self.assertEqual(self.mode.errors, [])
+        self.assertFalse(os.path.exists(core.STATE))
+
+    def test_denied_priority_leaves_no_record(self):
+        real = psutil.Process.nice
+
+        def deny(proc, value=None):
+            if value is not None:
+                raise psutil.AccessDenied(proc.pid)
+            return real(proc)
+        psutil.Process.nice = deny
+        self.mode.enable("FakeGame", self.game.pid)
+        self.assertEqual(core.read_json(core.STATE)["boost"]["game_priority"], [])
+        self.mode.disable()
+        self.assertEqual(self.mode.errors, [])
+
+
+class SingleInstance(unittest.TestCase):
+    def test_second_copy_refused(self):
+        name = "Local\\ZoneTestLock"
+        h = core.instance_lock(name)
+        self.assertIsNotNone(h)
+        code = f"import sys;sys.path.insert(0,{os.path.dirname(core.__file__)!r});import core;" \
+               f"print(core.instance_lock({name!r}) is None)"
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                             creationflags=core.NO_WINDOW).stdout.strip()
+        self.assertEqual(out, "True")
+        ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(h))
 
 
 class Detection(unittest.TestCase):
