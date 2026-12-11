@@ -211,20 +211,21 @@ class Boost(unittest.TestCase):
             os.remove(core.STATE)
 
     def test_priorities_set_and_restored(self):
+        g0, b0 = self.game.nice(), self.bg.nice()          # CI runners start processes below normal
         self.mode.enable("FakeGame", self.game.pid)
         self.assertEqual(self.game.nice(), psutil.HIGH_PRIORITY_CLASS)
         self.assertEqual(self.bg.nice(), psutil.BELOW_NORMAL_PRIORITY_CLASS)
         self.mode.disable()
-        self.assertEqual(self.game.nice(), psutil.NORMAL_PRIORITY_CLASS)
-        self.assertEqual(self.bg.nice(), psutil.NORMAL_PRIORITY_CLASS)
+        self.assertEqual((self.game.nice(), self.bg.nice()), (g0, b0))
         self.assertFalse(os.path.exists(core.STATE))
 
     def test_priorities_restored_after_crash(self):
+        g0, b0 = self.game.nice(), self.bg.nice()
         self.mode.enable("FakeGame", self.game.pid)
+        self.assertEqual(self.game.nice(), psutil.HIGH_PRIORITY_CLASS)
         del self.mode
         core.GameMode()
-        self.assertEqual(self.game.nice(), psutil.NORMAL_PRIORITY_CLASS)
-        self.assertEqual(self.bg.nice(), psutil.NORMAL_PRIORITY_CLASS)
+        self.assertEqual((self.game.nice(), self.bg.nice()), (g0, b0))
 
     def test_trim_frees_memory(self):
         import boost
